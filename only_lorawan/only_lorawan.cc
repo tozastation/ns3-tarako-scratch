@@ -117,7 +117,8 @@ double convert_string_to_double(std::string value)
 
 bool is_supported_garbage_type(std::string value)
 {
-    if (value == "○") return true;
+    if (!value.empty() && value.back() == '\r') value.pop_back();
+    if (value == "○" || value == "1") return true;
     else return false;
 }
 // --- Trace Callback Fuction --- //
@@ -209,7 +210,7 @@ int main (int argc, char *argv[])
     PacketMetadata::Enable();
 
     // ---  Read Garbage Station Map from CSV --- //
-    const string csv_file = "/Users/tozastation/workspace/ns-3.30/scratch/test_copy.csv";
+    const string csv_file = "./scratch/test_copy.csv";
     vector<vector<string>> data;
     vector<GarbageStation> g_stations;
 
@@ -301,6 +302,7 @@ int main (int argc, char *argv[])
     mobility_gw.Install (gateways);
     phyHelper.SetDeviceType (LoraPhyHelper::GW);
     macHelper.SetDeviceType (LorawanMacHelper::GW);
+    macHelper.SetRegion (LorawanMacHelper::EU);
     helper.Install (phyHelper, macHelper, gateways);
     
     // --- End Devices ---
@@ -312,7 +314,7 @@ int main (int argc, char *argv[])
     phyHelper.SetDeviceType (LoraPhyHelper::ED);
     macHelper.SetDeviceType (LorawanMacHelper::ED_A);
     macHelper.SetAddressGenerator (addrGen);
-    macHelper.SetRegion (LorawanMacHelper::AS923MHz);
+    macHelper.SetRegion (LorawanMacHelper::EU);
     NetDeviceContainer endDevicesNetDevices = helper.Install (phyHelper, macHelper, endDevices);
     macHelper.SetSpreadingFactorsUp (endDevices, gateways, channel);
 
@@ -352,6 +354,8 @@ int main (int argc, char *argv[])
     // Recieved Packet 
     unordered_map<int, NodeInfo> node_map;
     unordered_map<int, GarbageSensor> garbage_sensor_map;
+    node_map.reserve(endDevicesNetDevices.GetN());
+    garbage_sensor_map.reserve(endDevicesNetDevices.GetN());
 
     Ptr<NetworkServer> ns = nsModels.Get(0)->GetObject<NetworkServer>();
     ns->TraceConnectWithoutContext("ReceivedPacket", MakeBoundCallback(&OnPacketRecieved, &node_map));

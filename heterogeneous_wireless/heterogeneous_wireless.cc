@@ -4,6 +4,7 @@
  */
 
 #include "ns3/const.h"
+#include "ns3/csv.h"
 #include "ns3/garbage_station.h"
 #include "ns3/group_node.h"
 #include "ns3/tarako-application.h"
@@ -14,10 +15,14 @@
 #include "ns3/assert.h"
 #include "ns3/basic-energy-source-helper.h"
 #include "ns3/boolean.h"
+#include "ns3/building-penetration-loss.h"
+#include "ns3/buildings-helper.h"
+#include "ns3/buildings-module.h"
 #include "ns3/command-line.h"
 #include "ns3/config.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/core-module.h"
+#include "ns3/correlated-shadowing-propagation-loss-model.h"
 #include "ns3/file-helper.h"
 #include "ns3/forwarder-helper.h"
 #include "ns3/lora-helper.h"
@@ -54,15 +59,24 @@ NS_LOG_COMPONENT_DEFINE ("HeterogeneousWirelessNetworkModel");
 
 namespace {
 
+// ENU 局所平面直交座標の基準点（東浦町立北部中学校 GW1）
+constexpr double kOriginLat = 34.984811;
+constexpr double kOriginLon = 136.962978;
+
 struct SimConfig
 {
   bool enable_grouping = tarako::TarakoConst::EnableGrouping;
   bool enable_pairing_group = tarako::TarakoConst::EnablePairingGroup;
   bool enable_equalization = tarako::TarakoConst::EnableEqualization;
+  bool multi_gw = false;
+  bool realistic_channel = false;  // true で空間相関シャドウイング＋実建物透過損失を有効化
+  double auto_pair_radius_m = 0.0; // > 0 で距離ベースの自動ペアリング（grouping.csv の代替）
+  double jitter_sec = 0.0;         // > 0 で各ノードの初期起動時刻に [0, jitter_sec] のジッタを付与
   double sim_hours = 4.0;
   uint32_t run_number = 1;
   std::string map_file = "./scratch/test_copy.csv";
   std::string pair_file = "./scratch/grouping.csv";
+  std::string buildings_file = "./scratch/higashiura_buildings.csv";
   std::string output_dir = "./scratch/heterogeneous_wireless";
 };
 
@@ -71,6 +85,7 @@ struct InitialNodeSpec
   uint32_t id = 0;
   std::string belong_to;
   Vector geo_position;
+  Vector cartesian_position;
   std::string ble_network_addr;
   uint32_t lora_network_addr = 0;
 };
@@ -104,21 +119,22 @@ BuildInitialNodeSpecs (const std::string& map_file, Ptr<ListPositionAllocator> e
   uint32_t cnt_node = 0;
 
   // [ns-3のお作法] 緯度・経度（度）をそのまま MobilityModel に渡すと、1度=1m として
-  // 電波減衰が計算されてしまう。GeographicToCartesian() でメートル直交座標に変換し、
+  // 電波減衰が計算されてしまう。GeographicToEnu() で基準点からのメートル平面座標 (ENU) に変換し、
   // 同一ステーション内のゴミ箱はメートル単位 (1.0m) でオフセットする。
   // 元の緯度・経度は可視化ログ互換のため geo_position に保持する。
   auto add_node = [&] (const std::string& box_id,
                        double lat,
                        double lon,
                        double cartesian_offset_m) {
-    Vector cartesian = tarako::TarakoUtil::GeographicToCartesian (lat, lon, 1.0);
-    cartesian.x += cartesian_offset_m;
-    ed_allocator->Add (cartesian);
+    Vector enu = tarako::TarakoUtil::GeographicToEnu (lat, lon, 1.0, kOriginLat, kOriginLon);
+    enu.x += cartesian_offset_m;
+    ed_allocator->Add (enu);
 
     InitialNodeSpec spec;
     spec.id = cnt_node;
     spec.belong_to = box_id;
     spec.geo_position = Vector (lat, lon, 1.0);
+    spec.cartesian_position = enu;
     spec.ble_network_addr = FormatBleShortAddress (cnt_node);
     specs.push_back (std::move (spec));
     ++cnt_node;
@@ -146,6 +162,112 @@ BuildInitialNodeSpecs (const std::string& map_file, Ptr<ListPositionAllocator> e
         }
     }
   return specs;
+}
+
+// [自治体スケール対応] 実距離（メートル）に基づき、半径 radius_m 以内の別ステーション同士を
+// 自動ペアリングするマップを構築する（381 ステーション等でも手動 grouping.csv 不要）。
+// [ns-3のお作法] 国土地理院ベクトルタイルから抽出した実建物 CSV を読み込み、
+// ENU 平面座標の ns3::Building オブジェクト群として登録する。
+BuildingContainer
+LoadBuildingsFromCsv (const std::string& buildings_file)
+{
+  BuildingContainer container;
+  std::vector<std::vector<std::string>> rows;
+  tarako::Csv csv (buildings_file);
+  if (!csv.GetCsv (rows))
+    {
+      NS_LOG_WARN ("Buildings CSV not found: " << buildings_file << " (skipping building placement)");
+      return container;
+    }
+
+  // [ns-3 BuildingsHelperのお作法] ns3::Building は軸平行直方体 (AABB) のため、
+  // 斜めに隣接する実建物ポリゴンを AABB 化すると角同士が重なり、
+  // MakeMobilityModelConsistent() が "already inside another building!" で停止する。
+  // 既に登録した Box と 2D 重複する建物はスキップし、非重複 (disjoint) な集合にする。
+  std::vector<Box> placed_boxes;
+  placed_boxes.reserve (rows.size ());
+
+  for (size_t i = 1; i < rows.size (); ++i)
+    {
+      const auto& r = rows[i];
+      if (r.size () < 6)
+        {
+          continue;
+        }
+      const double min_lat = std::stod (r[0]);
+      const double max_lat = std::stod (r[1]);
+      const double min_lon = std::stod (r[2]);
+      const double max_lon = std::stod (r[3]);
+      const double height_m = std::stod (r[4]);
+      const std::string& btype = r[5];
+
+      const Vector sw = tarako::TarakoUtil::GeographicToEnu (min_lat, min_lon, 0.0, kOriginLat, kOriginLon);
+      const Vector ne = tarako::TarakoUtil::GeographicToEnu (max_lat, max_lon, height_m, kOriginLat, kOriginLon);
+      if (ne.x <= sw.x || ne.y <= sw.y || height_m <= 0.0)
+        {
+          continue;
+        }
+
+      const Box candidate (sw.x, ne.x, sw.y, ne.y, 0.0, height_m);
+      bool overlaps = false;
+      for (const auto& existing : placed_boxes)
+        {
+          if (!(candidate.xMax <= existing.xMin || existing.xMax <= candidate.xMin
+                || candidate.yMax <= existing.yMin || existing.yMax <= candidate.yMin))
+            {
+              overlaps = true;
+              break;
+            }
+        }
+      if (overlaps)
+        {
+          continue;
+        }
+      placed_boxes.push_back (candidate);
+
+      Ptr<Building> b = CreateObject<Building> ();
+      b->SetBoundaries (candidate);
+      b->SetBuildingType (btype == "commercial" ? Building::Commercial : Building::Residential);
+      b->SetExtWallsType (Building::ConcreteWithWindows);
+      b->SetNFloors (btype == "commercial" ? 4 : 2);
+      b->SetNRoomsX (2);
+      b->SetNRoomsY (2);
+      container.Add (b);
+    }
+  std::cout << "[INFO] Loaded " << container.GetN () << " non-overlapping real buildings from "
+            << buildings_file << std::endl;
+  return container;
+}
+
+std::unordered_map<std::string, std::vector<std::string>>
+BuildAutoPairMap (const std::vector<InitialNodeSpec>& specs, double radius_m)
+{
+  // ステーションごとの代表座標（最初のノード座標）を抽出
+  std::vector<std::pair<std::string, Vector>> stations;
+  std::unordered_map<std::string, size_t> seen;
+  for (const auto& s : specs)
+    {
+      if (seen.find (s.belong_to) == seen.end ())
+        {
+          seen[s.belong_to] = stations.size ();
+          stations.emplace_back (s.belong_to, s.cartesian_position);
+        }
+    }
+
+  std::unordered_map<std::string, std::vector<std::string>> pair_map;
+  pair_map.reserve (stations.size ());
+  for (size_t i = 0; i < stations.size (); ++i)
+    {
+      for (size_t j = i + 1; j < stations.size (); ++j)
+        {
+          if (CalculateDistance (stations[i].second, stations[j].second) <= radius_m)
+            {
+              pair_map[stations[i].first].push_back (stations[j].first);
+              pair_map[stations[j].first].push_back (stations[i].first);
+            }
+        }
+    }
+  return pair_map;
 }
 
 void
@@ -302,6 +424,11 @@ main (int argc, char* argv[])
   cmd.AddValue ("grouping", "Enable heterogeneous wireless grouping", cfg.enable_grouping);
   cmd.AddValue ("pairing", "Enable pairing across adjacent stations", cfg.enable_pairing_group);
   cmd.AddValue ("equalization", "Enable GL rotation equalization", cfg.enable_equalization);
+  cmd.AddValue ("multiGw", "Deploy 4 gateways covering all of Higashiura Town", cfg.multi_gw);
+  cmd.AddValue ("realisticChannel", "Enable CorrelatedShadowing + GSI BuildingPenetrationLoss", cfg.realistic_channel);
+  cmd.AddValue ("buildingsFile", "Path to GSI extracted buildings CSV", cfg.buildings_file);
+  cmd.AddValue ("autoPairRadius", "Auto-pair adjacent stations within radius in meters (0=use pairFile)", cfg.auto_pair_radius_m);
+  cmd.AddValue ("jitter", "Random initial activation jitter in seconds (0=disabled)", cfg.jitter_sec);
   cmd.AddValue ("hours", "Simulation duration in hours", cfg.sim_hours);
   cmd.AddValue ("run", "ns-3 RngSeedManager run number for reproducibility", cfg.run_number);
   cmd.AddValue ("mapFile", "Path to garbage box map CSV", cfg.map_file);
@@ -330,20 +457,52 @@ main (int argc, char* argv[])
   mobility_ed.SetPositionAllocator (ed_allocator);
   mobility_ed.Install (end_devices);
 
-  // 2. LoRaWAN Gateway (東浦町立北部中学校)
+  // 2. LoRaWAN Gateway(s)
   NodeContainer gateways;
-  gateways.Create (1);
   Ptr<ListPositionAllocator> gw_allocator = CreateObject<ListPositionAllocator> ();
-  gw_allocator->Add (tarako::TarakoUtil::GeographicToCartesian (34.984811, 136.962978, 15.0));
+  // 東浦町立北部中学校（デフォルト 1 基、ENU 原点）
+  gw_allocator->Add (tarako::TarakoUtil::GeographicToEnu (34.984811, 136.962978, 15.0, kOriginLat, kOriginLon));
+  if (cfg.multi_gw)
+    {
+      // 東浦町全域（5.7km x 6.8km）をカバーする追加 3 基
+      gw_allocator->Add (tarako::TarakoUtil::GeographicToEnu (34.969392, 136.924615, 15.0, kOriginLat, kOriginLon));
+      gw_allocator->Add (tarako::TarakoUtil::GeographicToEnu (34.953981, 136.962864, 15.0, kOriginLat, kOriginLon));
+      gw_allocator->Add (tarako::TarakoUtil::GeographicToEnu (34.973183, 136.967018, 15.0, kOriginLat, kOriginLon));
+      gateways.Create (4);
+    }
+  else
+    {
+      gateways.Create (1);
+    }
   MobilityHelper mobility_gw;
   mobility_gw.SetMobilityModel ("ns3::ConstantPositionMobilityModel");
   mobility_gw.SetPositionAllocator (gw_allocator);
   mobility_gw.Install (gateways);
 
+  // 2.5 Optional Real Buildings (GSI) & BuildingsHelper
+  BuildingContainer buildings;
+  if (cfg.realistic_channel)
+    {
+      buildings = LoadBuildingsFromCsv (cfg.buildings_file);
+      BuildingsHelper::Install (end_devices);
+      BuildingsHelper::Install (gateways);
+      BuildingsHelper::MakeMobilityModelConsistent ();
+    }
+
   // 3. LoRaWAN Channel & Helpers
   Ptr<LogDistancePropagationLossModel> loss = CreateObject<LogDistancePropagationLossModel> ();
   loss->SetPathLossExponent (3.76);
   loss->SetReference (1, 7.7);
+  if (cfg.realistic_channel)
+    {
+      // [ns-3 lorawanのお作法] 距離減衰 → 空間相関シャドウイング → 建物透過損失を
+      // SetNext() でチェーン接続する（lorawan complete-network-example.cc 準拠）。
+      Ptr<CorrelatedShadowingPropagationLossModel> shadowing =
+          CreateObject<CorrelatedShadowingPropagationLossModel> ();
+      loss->SetNext (shadowing);
+      Ptr<BuildingPenetrationLoss> building_loss = CreateObject<BuildingPenetrationLoss> ();
+      shadowing->SetNext (building_loss);
+    }
   Ptr<PropagationDelayModel> delay = CreateObject<ConstantSpeedPropagationDelayModel> ();
   Ptr<LoraChannel> channel = CreateObject<LoraChannel> (loss, delay);
 
@@ -393,7 +552,14 @@ main (int argc, char* argv[])
 
   // 6. Short-range (LR-WPAN / BLE-modeled) Channel & TarakoApplication via TarakoHelper
   Ptr<SingleModelSpectrumChannel> lr_wpan_channel = CreateObject<SingleModelSpectrumChannel> ();
-  lr_wpan_channel->AddPropagationLossModel (CreateObject<LogDistancePropagationLossModel> ());
+  Ptr<LogDistancePropagationLossModel> ble_loss = CreateObject<LogDistancePropagationLossModel> ();
+  if (cfg.realistic_channel)
+    {
+      // 住宅街の建物遮蔽を想定し、経路損失指数 3.2 + 空間相関シャドウイングを適用
+      ble_loss->SetPathLossExponent (3.2);
+      ble_loss->SetNext (CreateObject<CorrelatedShadowingPropagationLossModel> ());
+    }
+  lr_wpan_channel->AddPropagationLossModel (ble_loss);
   lr_wpan_channel->SetPropagationDelayModel (CreateObject<ConstantSpeedPropagationDelayModel> ());
 
   // 事前に全ノードの LoRaWAN アドレスを確定させておく
@@ -407,12 +573,22 @@ main (int argc, char* argv[])
       node_specs[i].lora_network_addr = ed_mac->GetDeviceAddress ().GetNwkAddr ();
     }
 
-  // [C++のお作法] ペア定義 CSV はループ外で 1 回だけ読み込み、ノード数回のディスク I/O を防ぐ。
+  // [C++のお作法] ペア定義はループ外で 1 回だけ構築する（距離自動ペアリング or CSV）。
   std::unordered_map<std::string, std::vector<std::string>> pair_map;
   if (cfg.enable_grouping && cfg.enable_pairing_group)
     {
-      pair_map = tarako::TarakoUtil::LoadPairMap (cfg.pair_file);
+      if (cfg.auto_pair_radius_m > 0.0)
+        {
+          pair_map = BuildAutoPairMap (node_specs, cfg.auto_pair_radius_m);
+        }
+      else
+        {
+          pair_map = tarako::TarakoUtil::LoadPairMap (cfg.pair_file);
+        }
     }
+
+  Ptr<UniformRandomVariable> jitter_rng = CreateObject<UniformRandomVariable> ();
+  jitter_rng->SetStream (50);
 
   tarako::TarakoHelper tarako_helper;
   tarako_helper.SetAttribute ("ActivationTime", TimeValue (Minutes (1)));
@@ -446,6 +622,11 @@ main (int argc, char* argv[])
       app->SetLrWpanNetDevice (lr_wpan_dev);
       app->SetLoraNetworkAddress (node_specs[i].lora_network_addr);
       app->SetBleNetworkAddress (node_specs[i].ble_network_addr);
+      if (cfg.jitter_sec > 0.0)
+        {
+          const double offset_s = jitter_rng->GetValue (0.0, cfg.jitter_sec);
+          app->SetActivationTime (Minutes (1) + Seconds (offset_s));
+        }
 
       AssignGroupRole (app, node_specs[i], node_specs, pair_map, cfg);
 
